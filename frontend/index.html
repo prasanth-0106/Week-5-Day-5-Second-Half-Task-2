@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Chat</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f7fa,#151a22);--panel:light-dark(#fff,#1f2630);--ink:light-dark(#18202b,#e8edf3);--line:light-dark(#d5dce5,#374252);--accent:#1d5fd1}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:grid;grid-template-columns:230px 1fr;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:12px;overflow:auto}
+main{display:flex;flex-direction:column;min-height:0;padding:12px}
+input,textarea,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px}
+button{cursor:pointer}aside>*{width:100%;margin-bottom:8px}
+#list button{display:block;width:100%;text-align:left;margin-bottom:4px;border:0;overflow-wrap:anywhere}
+#list button.on,#send{background:var(--accent);color:#fff}
+#log{flex:1;overflow:auto}.msg{max-width:70ch;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 12px;margin:8px 0;border-radius:8px;background:var(--panel)}
+.user{margin-left:auto;border:1px solid var(--accent)}
+#status{min-height:24px}#status.error{color:#d33}#status.limit{color:#b86e00}
+footer{display:flex;gap:8px}textarea{flex:1;resize:none}
+@media(max-width:600px){body{grid-template-columns:1fr;grid-template-rows:40vh 60vh}}
+</style></head><body>
+<aside>
+<input id="url" value="http://localhost:8000" aria-label="Server URL">
+<input id="key" type="password" placeholder="API key" aria-label="API key">
+<button id="save">Connect</button><button id="new">New chat</button><button id="usage">Usage report</button>
+<div id="list"></div>
+</aside>
+<main>
+<div id="log" aria-live="polite"></div>
+<div id="status" role="status">Enter your API key and press Connect.</div>
+<footer><textarea id="box" rows="2" placeholder="Type a message" aria-label="Message"></textarea>
+<button id="send">Send</button><button id="stop" hidden>Stop generating</button></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let current = null, ctrl = null;
+$("key").value = sessionStorage.getItem("key") || "";
+
+function status(text, type = "") { $("status").textContent = text; $("status").className = type; }
+function bubble(role, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + role; d.textContent = text; $("log").append(d);
+  $("log").scrollTop = $("log").scrollHeight; return d;
+}
+async function api(path, opts = {}) {
+  let r;
+  try {
+    r = await fetch($("url").value + path, { ...opts,
+      headers: { "X-API-Key": $("key").value, "Content-Type": "application/json" } });
+  } catch (e) {
+    if (e.name === "AbortError") throw e;
+    throw new Error("Cannot reach the server. Check the URL and CORS_ORIGINS.");
+  }
+  if (r.status === 429) {
+    const e = new Error(`Rate limit reached. Try again in ${r.headers.get("Retry-After")} seconds.`);
+    e.type = "limit"; throw e;
+  }
+  if (!r.ok) {
+    const d = (await r.json().catch(() => ({}))).detail;
+    throw new Error(typeof d === "string" ? d : `Request failed (${r.status}).`);
+  }
+  return r;
+}
+const fail = e => status(e.message, e.type || "error");
+
+async function loadList() {
+  const items = await (await api("/sessions")).json();
+  $("list").replaceChildren(...items.map(s => {
+    const b = document.createElement("button");
+    b.textContent = s.title; b.className = s.id === current ? "on" : "";
+    b.onclick = () => open(s.id).catch(fail); return b;
+  }));
+}
+async function open(id) {
+  if (ctrl) return;
+  status("Loading messages...");
+  const msgs = await (await api(`/sessions/${id}/messages`)).json();
+  current = id; $("log").replaceChildren();
+  msgs.forEach(m => bubble(m.role, m.content));
+  await loadList(); status("");
+}
+async function newChat() {
+  if (ctrl) return;
+  const s = await (await api("/sessions", { method: "POST" })).json();
+  await open(s.id);
+}
+async function send() {
+  const content = $("box").value.trim();
+  if (!content || ctrl) return;
+  ctrl = new AbortController();
+  $("send").disabled = true; $("stop").hidden = false;
+  let out;
+  try {
+    if (!current) { const s = await (await api("/sessions", { method: "POST" })).json(); current = s.id; }
+    status("Waiting for reply...");
+    const r = await api(`/sessions/${current}/chat`, { method: "POST",
+      body: JSON.stringify({ content }), signal: ctrl.signal });
+    $("box").value = ""; bubble("user", content); out = bubble("assistant", "");
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "", finished = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const parts = (buf + value).split("\n\n"); buf = parts.pop();
+      for (const p of parts) {
+        const d = JSON.parse(p.slice(6));
+        if (d.error) throw new Error(d.error);
+        if (d.done) finished = true;
+        if (d.delta) { out.textContent += d.delta; status("Generating..."); $("log").scrollTop = $("log").scrollHeight; }
+      }
+    }
+    if (!finished) throw new Error("The connection dropped before the reply finished.");
+    status("");
+  } catch (e) {
+    e.name === "AbortError" ? status("Stopped.") : fail(e);
+    if (out && !out.textContent) out.remove();
+  } finally {
+    ctrl = null; $("send").disabled = false; $("stop").hidden = true;
+    loadList().catch(() => {});
+  }
+}
+$("save").onclick = async () => {
+  sessionStorage.setItem("key", $("key").value);
+  current = null; $("log").replaceChildren(); $("list").replaceChildren();
+  try { status("Connecting..."); await loadList(); status("Connected."); } catch (e) { fail(e); }
+};
+$("new").onclick = () => newChat().catch(fail);
+$("usage").onclick = async () => {
+  try {
+    const u = await (await api("/usage")).json();
+    status(`Replies: ${u.requests}. Tokens in: ${u.tokens_in}, out: ${u.tokens_out}. Cost: $${u.cost_usd}`);
+  } catch (e) { fail(e); }
+};
+$("send").onclick = send;
+$("stop").onclick = () => ctrl && ctrl.abort();
+$("box").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } };
+</script></body></html>
